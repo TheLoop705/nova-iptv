@@ -71,14 +71,18 @@ export async function removeItem(key: string): Promise<void> {
   }
 }
 
-/** Removes every key that starts with `prefix` (a playlist's per-category caches). */
-export async function removeByPrefix(prefix: string): Promise<void> {
+/**
+ * Removes every key that starts with `prefix` (a playlist's per-category caches), except keys that
+ * start with `keep`. Also sweeps pages left behind by a write the system killed part-way.
+ */
+export async function removeByPrefix(prefix: string, keep?: string): Promise<void> {
   try {
     if (!dir.exists) return;
     const start = fileName(prefix);
+    const spare = keep === undefined ? undefined : fileName(keep);
     const checkpoint = createCheckpoint();
     for (const entry of dir.list()) {
-      if (entry instanceof File && entry.name.startsWith(start)) entry.delete();
+      if (entry instanceof File && entry.name.startsWith(start) && !(spare && entry.name.startsWith(spare))) entry.delete();
       const pause = checkpoint();
       if (pause) await pause;
     }

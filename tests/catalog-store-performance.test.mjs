@@ -11,7 +11,7 @@ const info = { seasons: [{ season: 1, name: 'Season 1', episodes: [{ id: '1', se
 globalThis.__catalogSettings = { playlists: [], prefs: { epgRefreshHours: 12, epgPastDays: 1, epgFutureDays: 2 }, vodProgress: {}, history: {} };
 globalThis.__catalogApi = {};
 const storage = new Map();
-globalThis.__catalogStorage = { getItem: async (key) => storage.get(key) ?? null, setItem: async (key, value) => { storage.set(key, value); }, removeItem: async (key) => { storage.delete(key); }, removeByPrefix: async (prefix) => { for (const key of storage.keys()) if (key.startsWith(prefix)) storage.delete(key); } };
+globalThis.__catalogStorage = { getItem: async (key) => storage.get(key) ?? null, setItem: async (key, value) => { storage.set(key, value); }, removeItem: async (key) => { storage.delete(key); }, removeByPrefix: async (prefix, keep) => { for (const key of storage.keys()) if (key.startsWith(prefix) && !(keep !== undefined && key.startsWith(keep))) storage.delete(key); } };
 globalThis.__catalogPlayer = { playVod() {} };
 globalThis.__catalogHttp = { streamCalls: 0 };
 const apiNames = ['xtreamLogin', 'xtreamLive', 'xtreamEpgUrl', 'xtreamMovies', 'xtreamSeries', 'xtreamVodCategories', 'xtreamSeriesCategories', 'xtreamShortEpg', 'xtreamMovieInfo', 'xtreamSeriesInfo', 'xtreamMovieUrl', 'xtreamEpisodeUrl'];
@@ -121,6 +121,51 @@ test('unreadable catalog cache falls back to the provider and a scoped refresh k
   assert.equal(shows, 1);
   assert.equal(useLibrary.getState().series, seriesBefore);
   assert.equal(useLibrary.getState().movies['1'][0].id, 'v2');
+});
+
+test('full listings persist compactly, read back intact and replace every older page', async () => {
+  seed();
+  const many = Array.from({ length: 1203 }, (_, i) => ({ ...movie('v' + (i + 1), String(i % 7)), poster: i % 2 ? `https://img.test/${i}.jpg` : undefined, rating: '7.1' }));
+  globalThis.__catalogApi.xtreamMovies = async () => many;
+  // Pages from an older cache format and from a write the system killed part-way.
+  storage.set('vod:a:allMovies:oldtoken:0', [movie()]);
+  storage.set('vod:a:allMovies:killed:5', { k: ['id'], r: [['v1']] });
+  await useLibrary.getState().loadAllVod('movie');
+  const index = storage.get('vod:a:allMovies');
+  assert.equal(index.format, 2);
+  assert.equal(index.pages, 3, '500 titles per page');
+  const pages = [...storage.keys()].filter((key) => key.startsWith('vod:a:allMovies:'));
+  assert.deepEqual(pages.sort(), [0, 1, 2].map((n) => `vod:a:allMovies:${index.token}:${n}`).sort(), 'stale and orphaned pages are swept');
+  assert.deepEqual([...storage.get(pages[0]).k].sort(), ['categoryId', 'id', 'name', 'poster', 'rating', 'streamId'], 'field names are stored once per page');
+  // A fresh session reads the compact pages back into the same titles.
+  useLibrary.getState().reset();
+  seed();
+  globalThis.__catalogApi.xtreamMovies = async () => { throw Error('cache should be used'); };
+  await useLibrary.getState().loadAllVod('movie');
+  const loaded = Object.values(useLibrary.getState().movies).flat().sort((x, y) => Number(x.id.slice(1)) - Number(y.id.slice(1)));
+  assert.equal(loaded.length, many.length);
+  assert.deepEqual(loaded[1], many[1]);
+  assert.equal('poster' in loaded[0], false, 'missing fields stay missing');
+});
+
+test('a full listing is ready for search before it has been saved to disk', async () => {
+  seed();
+  globalThis.__catalogApi.xtreamMovies = async () => [movie()];
+  const originalSet = globalThis.__catalogStorage.setItem;
+  let release;
+  const saving = new Promise((resolve) => { release = resolve; });
+  globalThis.__catalogStorage.setItem = async (key, value) => { if (key.startsWith('vod:a:allMovies')) await saving; return originalSet(key, value); };
+  try {
+    const load = useLibrary.getState().loadAllVod('movie');
+    for (let i = 0; i < 50 && useLibrary.getState().vodStatus.allMovies !== 'ready'; i++) await pause(1);
+    assert.equal(useLibrary.getState().vodStatus.allMovies, 'ready');
+    assert.equal(useLibrary.getState().movieCount, 1);
+    release();
+    await load;
+  } finally {
+    globalThis.__catalogStorage.setItem = originalSet;
+  }
+  assert.equal(storage.get('vod:a:allMovies').pages, 1);
 });
 
 test('a failed forced catalog refresh preserves existing usable results and stops retrying', async () => {

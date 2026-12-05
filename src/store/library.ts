@@ -8,6 +8,7 @@ import { readPlaylistCache, removePlaylistCache, writePlaylistCache, type Playli
 import { buildEpgIndexAsync } from '../services/epg';
 import { readEpgCache, removeEpgCache, writeEpgCache } from '../services/epgCache';
 import { createCheckpoint, throwIfAborted } from '../utils/cooperative';
+import { warmSearchTitles } from '../services/catalogSearch';
 import { emptyEpg, mergeEpg, XmltvParser, type EpgData } from '../services/xmltv';
 import {
   AuthError,
@@ -207,25 +208,60 @@ const catalogRequests = new Map<string, { generation: number; promise: Promise<v
 const PLAYLIST_TTL = 24 * 3600000;
 const VOD_TTL = 12 * 3600000;
 const vodPrefix = (id: string) => `vod:${id}:`;
-interface VodCache { source: PlaylistSource; at: number; token: string; pages: number }
+/** Page format 2: each page stores its field names once, then one value array per title. */
+const VOD_FORMAT = 2;
+/** Titles per page file. Fewer, larger files cost far fewer filesystem calls on slow TV flash. */
+const VOD_PAGE = 500;
+interface VodCache { source: PlaylistSource; at: number; token: string; pages: number; format?: number }
+interface VodPage { k: string[]; r: unknown[][] }
 const vodPageKey = (key: string, cache: VodCache, page: number) => `${key}:${cache.token}:${page}`;
+
+/** Field names are written once per page rather than once per title: roughly a third less storage. */
+function packVod(rows: readonly object[]): VodPage {
+  const k: string[] = [];
+  const column = new Map<string, number>();
+  for (const row of rows) {
+    for (const field in row) {
+      if ((row as any)[field] !== undefined && !column.has(field)) { column.set(field, k.length); k.push(field); }
+    }
+  }
+  const r = rows.map((row) => {
+    const values = k.map((field) => (row as any)[field] ?? null);
+    while (values.length && values[values.length - 1] === null) values.pop();
+    return values;
+  });
+  return { k, r };
+}
+
+function unpackVod<T>(page: VodPage | null): T[] | null {
+  if (!page || !Array.isArray(page.k) || !Array.isArray(page.r)) return null;
+  const { k } = page;
+  const out: T[] = [];
+  for (const values of page.r) {
+    if (!Array.isArray(values)) return null;
+    const row: any = {};
+    for (let i = 0; i < values.length; i++) if (values[i] !== null) row[k[i]] = values[i];
+    if (typeof row.id !== 'string' || typeof row.name !== 'string') return null;
+    out.push(row as T);
+  }
+  return out;
+}
 
 /** Cache lists in bounded pages, so native JSON work never grows with a whole catalogue. */
 async function readVod<T>(p: Playlist, part: string, signal: AbortSignal): Promise<{ at: number; v: T[] } | null> {
-  return withCacheLock(vodPrefix(p.id), async () => {
-    const key = vodPrefix(p.id) + part;
+  const key = vodPrefix(p.id) + part;
+  return withCacheLock(key, async () => {
     const cache = await getItem<VodCache>(key);
     throwIfAborted(signal);
-    if (!cache || !cache.source || !samePlaylistSource(cache.source, p) || !Number.isInteger(cache.pages)
+    if (!cache || cache.format !== VOD_FORMAT || !cache.source || !samePlaylistSource(cache.source, p) || !Number.isInteger(cache.pages)
       || cache.pages < 0 || typeof cache.token !== 'string' || !Number.isFinite(cache.at)) return null;
     const v: T[] = [];
     const checkpoint = createCheckpoint(signal);
     for (let page = 0; page < cache.pages; page++) {
-      const rows = await getItem<T[]>(vodPageKey(key, cache, page));
+      const rows = unpackVod<T>(await getItem<VodPage>(vodPageKey(key, cache, page)));
       throwIfAborted(signal);
-      if (!Array.isArray(rows)) return null;
-      if (rows.some((row: any) => !row || typeof row.id !== 'string' || typeof row.name !== 'string')) return null;
-      v.push(...rows);
+      if (!rows) return null;
+      for (const row of rows) v.push(row);
       const pause = checkpoint();
       if (pause) await pause;
     }
@@ -233,17 +269,16 @@ async function readVod<T>(p: Playlist, part: string, signal: AbortSignal): Promi
   });
 }
 
-async function writeVod<T>(p: Playlist, part: string, list: T[], signal: AbortSignal) {
-  return withCacheLock(vodPrefix(p.id), async () => {
+async function writeVod<T extends object>(p: Playlist, part: string, list: T[], signal: AbortSignal) {
+  const key = vodPrefix(p.id) + part;
+  return withCacheLock(key, async () => {
     throwIfAborted(signal);
-    const key = vodPrefix(p.id) + part;
-    const old = await getItem<VodCache>(key);
-    const cache: VodCache = { source: playlistSource(p), at: Date.now(), token: Math.random().toString(36).slice(2), pages: 0 };
+    const cache: VodCache = { source: playlistSource(p), at: Date.now(), token: Math.random().toString(36).slice(2), pages: 0, format: VOD_FORMAT };
     const checkpoint = createCheckpoint(signal);
     try {
-      for (let start = 0; start < list.length; start += 128) {
+      for (let start = 0; start < list.length; start += VOD_PAGE) {
         throwIfAborted(signal);
-        await setItem(vodPageKey(key, cache, cache.pages), list.slice(start, start + 128));
+        await setItem(vodPageKey(key, cache, cache.pages), packVod(list.slice(start, start + VOD_PAGE)));
         cache.pages++;
         const pause = checkpoint();
         if (pause) await pause;
@@ -254,16 +289,13 @@ async function writeVod<T>(p: Playlist, part: string, list: T[], signal: AbortSi
       for (let page = 0; page < cache.pages; page++) await removeItem(vodPageKey(key, cache, page));
       throw error;
     }
-    if (old?.token) for (let page = 0; page < old.pages; page++) {
-      await removeItem(vodPageKey(key, old, page));
-      const pause = checkpoint();
-      if (pause) await pause;
-    }
+    // One sweep removes the previous pages, older-format pages and any left by a killed write.
+    await removeByPrefix(key + ':', `${key}:${cache.token}:`);
   });
 }
 
-async function cachedVod<T>(p: Playlist, part: string, signal: AbortSignal, isCurrent: () => boolean,
-  fetch: () => Promise<T[]>, apply: (v: T[]) => Promise<void> | void, ttl = VOD_TTL, force = false) {
+async function cachedVod<T extends object>(p: Playlist, part: string, signal: AbortSignal, isCurrent: () => boolean,
+  fetch: () => Promise<T[]>, apply: (v: T[]) => Promise<void> | void, ttl = VOD_TTL, force = false, ready?: () => void) {
   // An unreadable persisted page must not prevent recovery from the provider.
   const saved = force ? null : await readVod<T>(p, part, signal).catch(() => {
     throwIfAborted(signal);
@@ -277,6 +309,8 @@ async function cachedVod<T>(p: Playlist, part: string, signal: AbortSignal, isCu
     if (!isCurrent()) return;
     if (!list.length && saved?.v.length) return;
     await apply(list);
+    // Usable now: saving to disk must not keep search and browse waiting.
+    if (isCurrent()) ready?.();
     if (isCurrent()) await writeVod(p, part, list, signal).catch(() => {});
   } catch (error) {
     throwIfAborted(signal);
@@ -720,13 +754,15 @@ export const useLibrary = create<LibraryState>((set, get) => ({
           try {
             const apply = async (list: (VodItem | SeriesItem)[]) => {
               const data = await groupCatalog(list, signal);
+              // Search's normalized titles, prepared while the list loads rather than on the first query.
+              await warmSearchTitles(list, signal);
               if (!isCurrent()) return;
               if (movie) set({ movies: data.byCategory as Record<string, VodItem[]>, movieCount: data.count, moviesAllLoaded: true });
               else set({ series: data.byCategory as Record<string, SeriesItem[]>, seriesCount: data.count, seriesAllLoaded: true });
             };
             await cachedVod<VodItem | SeriesItem>(p, part, signal, isCurrent,
               () => movie ? xtreamMovies(p, undefined, signal) : xtreamSeries(p, undefined, signal),
-              apply, VOD_TTL, opts.force || attempt > 0);
+              apply, VOD_TTL, opts.force || attempt > 0, () => status('ready'));
             status('ready');
             return;
           } catch {

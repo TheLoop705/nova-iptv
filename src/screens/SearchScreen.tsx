@@ -42,9 +42,15 @@ export function SearchScreen() {
   const k = useMemo(() => (tv ? s : (n: number) => n * 1.1), [tv, s]);
   const channels = useLibrary((st) => st.channels);
   const playlistId = useLibrary((st) => st.playlistId);
-  const sharedPlaylist = useSettings((st) => st.playlists.find((p) => p.id === playlistId)?.type === 'm3u');
+  const playlistType = useSettings((st) => st.playlists.find((p) => p.id === playlistId)?.type);
+  const sharedPlaylist = playlistType === 'm3u';
+  // Only Xtream loads full movie/series lists on demand; other sources have them with the playlist.
+  const xtream = playlistType === 'xtream';
   const { saved, remember, update } = useBrowseSession<{ q: string; scope?: SearchScope; zone: Zone; idx: number; key?: string; nonce: number; offset: number }>(playlistId, 'search');
   const libraryReady = useLibrary((st) => st.catalogStatus === 'ready');
+  const libraryFailed = useLibrary((st) => st.catalogStatus === 'error');
+  const moviesAllLoaded = useLibrary((st) => st.moviesAllLoaded);
+  const seriesAllLoaded = useLibrary((st) => st.seriesAllLoaded);
   const movies = useLibrary((st) => st.movies);
   const series = useLibrary((st) => st.series);
   const pid = useLibrary((st) => st.playlistId);
@@ -73,10 +79,15 @@ export function SearchScreen() {
   const searchChannels = needsChannels ? channels : emptyCatalog.channels;
   const searchMovies = needsMovies ? movies : emptyCatalog.movies;
   const searchSeries = needsSeries ? series : emptyCatalog.series;
+  // A full list counts as loading until it has arrived, including before its request starts, so
+  // "No results" never shows while only the already-browsed categories have been searched.
+  const listPending = (all: boolean, status?: string) => xtream && !libraryFailed && !all && status !== 'error';
   const loading = ((needsChannels || sharedPlaylist) && (channelStatus === 'loading' || channelStatus === 'idle'))
-    || (needsMovies && vodStatus.allMovies === 'loading') || (needsSeries && vodStatus.allSeries === 'loading');
+    || (needsMovies && listPending(moviesAllLoaded, vodStatus.allMovies))
+    || (needsSeries && listPending(seriesAllLoaded, vodStatus.allSeries));
   const unavailable = searchError || ((needsChannels || sharedPlaylist) && channelStatus === 'error')
-    || (needsMovies && vodStatus.allMovies === 'error') || (needsSeries && vodStatus.allSeries === 'error');
+    || (needsMovies && vodStatus.allMovies === 'error') || (needsSeries && vodStatus.allSeries === 'error')
+    || (xtream && libraryFailed && (needsMovies || needsSeries));
   const [hits, setHits] = useState<SearchHit[]>([]);
   const [searching, setSearching] = useState(false);
   const [listening, setListening] = useState(false);
@@ -92,13 +103,12 @@ export function SearchScreen() {
   const keyboardTimers = useRef(new Set<ReturnType<typeof setTimeout>>());
   const rowH = tv ? s(50) : 64;
 
-  // Full catalogs load only when a query needs them; matching runs in cancellable slices.
+  // Full catalogs start loading as soon as Search opens, so a large movie list is usually ready (or
+  // well under way) by the time the query is typed. Matching runs in cancellable slices.
   useEffect(() => {
-    if (!libraryReady || q.trim().length < 2) return;
-    if (scope === 'channel') return;
-    const timer = setTimeout(() => void loadAllVod(scope === 'all' ? undefined : scope), 180);
-    return () => clearTimeout(timer);
-  }, [q, scope, playlistId, libraryReady, loadAllVod]);
+    if (!libraryReady || scope === 'channel') return;
+    void loadAllVod(scope === 'all' ? undefined : scope);
+  }, [scope, playlistId, libraryReady, loadAllVod]);
   // Live data is lazy; channel rows subscribe separately to their programme.
   useEffect(() => {
     if (!needsChannels) return;

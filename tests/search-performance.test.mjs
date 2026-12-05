@@ -78,3 +78,31 @@ test('already aborted searches do no work and changed titles invalidate normaliz
   assert.equal((await searchCatalog('old film', catalog)).length, 0);
   assert.equal((await searchCatalog('new film', catalog)).length, 1);
 });
+
+test('provider-tagged titles rank as exact/prefix matches instead of being cut by the result cap', async () => {
+  // 300 plain "contains" matches come first in the catalog; the tagged exact title comes last.
+  const items = Array.from({ length: 300 }, (_, i) => movie('f' + i, `EN - Last Star ${i}`));
+  items.push(movie('target', 'EN - Star Wars (1977)'), movie('target-de', '|DE| Star Wars (1977)'));
+  const hits = await searchCatalog('star', { ...empty, movies: { '1': items } }, undefined, 'movie');
+  assert.equal(hits[0].item.id, 'target', 'tagged prefix match must outrank titles that merely contain the query');
+  assert.ok(hits.some((hit) => hit.item.id === 'target-de'), 'each language version is its own result');
+  // Real titles keep their first word: "Dune: Part Two" is not a provider tag.
+  const dune = await searchCatalog('part two', { ...empty, movies: { '1': [movie('d', 'Dune: Part Two')] } }, undefined, 'movie');
+  assert.equal(dune.length, 1);
+  const exact = await searchCatalog('dune part two', { ...empty, movies: { '1': [movie('x', 'Dune: Part Two (Extended)'), movie('d', 'Dune: Part Two')] } }, undefined, 'movie');
+  assert.equal(exact[0].item.id, 'd');
+});
+
+test('a reloaded catalog with new objects reuses normalized titles', async () => {
+  const names = Array.from({ length: 20000 }, (_, i) => `NF - Reload Title ${i}`);
+  const first = { ...empty, movies: { '1': names.map((name, i) => movie('r' + i, name)) } };
+  const cold = performance.now();
+  await searchCatalog('reload title 19999', first, undefined, 'movie');
+  const coldMs = performance.now() - cold;
+  const second = { ...empty, movies: { '1': names.map((name, i) => movie('r' + i, name)) } };
+  const warm = performance.now();
+  const hits = await searchCatalog('reload title 19999', second, undefined, 'movie');
+  const warmMs = performance.now() - warm;
+  assert.equal(hits[0].item.id, 'r19999');
+  console.log(JSON.stringify({ workload: 'search after catalog reload', coldMs, warmMs }));
+});

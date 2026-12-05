@@ -42,7 +42,14 @@ export class HttpError extends Error {
 
 export interface FetchOpts {
   ua?: string;
+  /** Limit for the whole request; 0 means none. Default 180 s. */
   timeoutMs?: number;
+  /**
+   * Fails only when the server sends nothing for this long (waiting for the response or the next
+   * bytes). Time spent processing received data never counts, so a slow device parsing a huge
+   * catalog can't time out a healthy download.
+   */
+  idleTimeoutMs?: number;
   signal?: AbortSignal;
   /** bytes received so far (big playlists and channel lists: shown on the loading screen) */
   onProgress?: (bytes: number) => void;
@@ -81,10 +88,23 @@ export async function streamText(
   throwIfAborted(opts.signal);
   const controller = new AbortController();
   let timedOut = false;
-  const timer = setTimeout(() => {
+  const expire = () => {
     timedOut = true;
     controller.abort();
-  }, opts.timeoutMs ?? 180000);
+  };
+  const total = opts.timeoutMs ?? 180000;
+  const timer = total > 0 ? setTimeout(expire, total) : undefined;
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Runs `operation` (a network wait) under the idle limit; processing outside it is not timed. */
+  const network = async <T,>(operation: Promise<T>): Promise<T> => {
+    if (opts.idleTimeoutMs) idleTimer = setTimeout(expire, opts.idleTimeoutMs);
+    try {
+      return await waitFor(operation);
+    } finally {
+      if (idleTimer !== undefined) clearTimeout(idleTimer);
+      idleTimer = undefined;
+    }
+  };
   const cancel = () => controller.abort();
   opts.signal?.addEventListener('abort', cancel, { once: true });
   const signal = controller.signal;
@@ -181,13 +201,13 @@ export async function streamText(
     if (!isWeb) headers['User-Agent'] = opts.ua || DEFAULT_UA;
     // React Native's global fetch buffers the body; Expo exposes a true stream.
     const transport = isWeb ? globalThis.fetch : expoFetch;
-    const res = await waitFor(transport(proxify(url, opts.ua || DEFAULT_UA), { headers, signal }));
+    const res = await network(transport(proxify(url, opts.ua || DEFAULT_UA), { headers, signal }));
     if (!res.ok) throw new HttpError(res.status, `HTTP ${res.status} for ${redact(url)}`);
     const body = res.body;
     if (body && typeof body.getReader === 'function') {
       reader = body.getReader();
       while (true) {
-        const { done, value } = await waitFor(reader.read());
+        const { done, value } = await network(reader.read());
         if (done) break;
         if (value?.length) {
           bytes += value.length;
@@ -196,7 +216,7 @@ export async function streamText(
         }
       }
     } else {
-      const buf = new Uint8Array(await waitFor(res.arrayBuffer()));
+      const buf = new Uint8Array(await network(res.arrayBuffer()));
       bytes = buf.length;
       onProgress?.(bytes);
       await handleBytes(buf);
@@ -213,7 +233,8 @@ export async function streamText(
     }
     throw e;
   } finally {
-    clearTimeout(timer);
+    if (timer !== undefined) clearTimeout(timer);
+    if (idleTimer !== undefined) clearTimeout(idleTimer);
     opts.signal?.removeEventListener('abort', cancel);
     if (!complete) {
       controller.abort();

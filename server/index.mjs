@@ -198,10 +198,11 @@ function checkTarget(url) {
   if (!ALLOW_PRIVATE && /^localhost$|\.localhost$|\.local$|\.internal$/i.test(host)) throw new BlockedError(`Refusing to connect to ${host}`);
 }
 
-function requestOnce(url, headers, signal) {
+function requestOnce(url, headers, signal, timeout = 30000) {
   return new Promise((resolvePromise, reject) => {
     const mod = url.protocol === 'https:' ? https : http;
-    const req = mod.request(url, { method: 'GET', headers, lookup: guardedLookup, signal, timeout: 30000 }, resolvePromise);
+    // A socket inactivity limit: it applies while waiting for the first byte and between chunks.
+    const req = mod.request(url, { method: 'GET', headers, lookup: guardedLookup, signal, timeout }, resolvePromise);
     req.on('timeout', () => req.destroy(new Error('Upstream timed out')));
     req.on('error', reject);
     req.end();
@@ -209,11 +210,11 @@ function requestOnce(url, headers, signal) {
 }
 
 /** GET with redirects followed manually so every hop goes through checkTarget + guardedLookup. */
-async function fetchUpstream(url, headers, signal) {
+async function fetchUpstream(url, headers, signal, timeout) {
   let current = url;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     checkTarget(current);
-    const res = await requestOnce(current, headers, signal);
+    const res = await requestOnce(current, headers, signal, timeout);
     const status = res.statusCode ?? 502;
     if (status >= 300 && status < 400 && res.headers.location) {
       res.resume();
@@ -277,7 +278,9 @@ async function handleProxy(req, res, params) {
   let upstream;
   let finalUrl;
   try {
-    ({ res: upstream, finalUrl } = await fetchUpstream(url, headers, controller.signal));
+    // Panels can take over a minute to start sending a full movie/series listing or guide.
+    const timeout = GZIP_UPSTREAM.test(url.pathname) ? 120_000 : 30_000;
+    ({ res: upstream, finalUrl } = await fetchUpstream(url, headers, controller.signal, timeout));
   } catch (e) {
     if (controller.signal.aborted) return;
     const blocked = e instanceof BlockedError;

@@ -206,11 +206,11 @@ export async function removeItem(key: string): Promise<void> {
 }
 
 /** Removes every key that starts with `prefix` (a playlist's per-category caches; they stay in this browser). */
-export async function removeByPrefix(prefix: string): Promise<void> {
+export async function removeByPrefix(prefix: string, keep?: string): Promise<void> {
   if (!idb) return;
   try {
     const all = await keys(idb);
-    await delMany(all.filter((k) => typeof k === 'string' && k.startsWith(prefix)), idb);
+    await delMany(all.filter((k) => typeof k === 'string' && k.startsWith(prefix) && !(keep !== undefined && k.startsWith(keep))), idb);
   } catch (e) {
     console.warn('storage.removeByPrefix failed', prefix, e);
   }

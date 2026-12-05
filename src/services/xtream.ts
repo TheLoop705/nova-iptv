@@ -105,10 +105,16 @@ export async function xtreamSeriesCategories(p: Playlist, signal?: AbortSignal):
   return rows(cats, 'category_id').map((c) => ({ id: String(c.category_id), name: String(c.category_name ?? '') }));
 }
 
+const CATALOG_IDLE_MS = 120_000;
+const CATALOG_CEILING_MS = 20 * 60_000;
+
 async function fetchCatalog<T>(url: string, p: Playlist, normalize: (value: any) => T | undefined, signal?: AbortSignal, onProgress?: (bytes: number) => void): Promise<T[]> {
   const parser = new CatalogJsonParser(normalize, signal);
   try {
-    await streamText(url, { ua: p.userAgent, timeoutMs: 120000, signal }, (chunk) => parser.push(chunk), onProgress);
+    // Full listings can be tens of MB: panels may think for a minute before the first byte, and a
+    // Fire TV stick parses slower than it downloads. Only give up when the server goes silent;
+    // the overall ceiling just stops an endless trickle.
+    await streamText(url, { ua: p.userAgent, timeoutMs: CATALOG_CEILING_MS, idleTimeoutMs: CATALOG_IDLE_MS, signal }, (chunk) => parser.push(chunk), onProgress);
     return parser.finish();
   } catch (error: any) {
     if (error instanceof SyntaxError) throw new Error(`Invalid catalog response from ${redact(url)}`);

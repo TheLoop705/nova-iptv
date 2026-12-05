@@ -41,6 +41,19 @@ export function compactTitle(title: string): string {
   return fold(title).replace(/[^a-z0-9]+/g, '');
 }
 
+// Providers tag titles with language/quality/source labels: "EN - Dune", "|4K| Dune", "[DE] Dune",
+// "NF: Dune", "UK: BBC One". Only upper-case/digit tags followed by a separator count, so real titles
+// such as "Dune: Part Two" keep their first word.
+const PROVIDER_TAG = /^(?:\s*(?:[[(|]\s*[^\])|]{1,16}\s*[\])|]|[A-Z0-9][A-Z0-9+&.]{0,9}\s*(?:\s-\s?|:|\|))\s*)+/;
+
+/** The compact title without leading provider tags, or undefined when there were none. */
+export function compactLead(title: string): string | undefined {
+  const match = PROVIDER_TAG.exec(title);
+  if (!match || match[0].length >= title.length) return undefined;
+  const lead = compactTitle(title.slice(match[0].length));
+  return lead || undefined;
+}
+
 // Lists are replaced, never changed in place, so a list's compact titles are worked out once
 const compactCache = new WeakMap<readonly { name: string }[], string[]>();
 
@@ -56,18 +69,20 @@ export function compactTitles(list: readonly { name: string }[]): string[] {
 
 /**
  * 0 = no match; higher is better. Every query word must appear in the title;
- * titles that start with the query rank above ones that merely contain it.
+ * titles that start with the query rank above ones that merely contain it. `lead` is the title
+ * without provider tags ("EN - Dune" → "dune"), so tagged titles still rank as exact/prefix matches.
  */
-export function matchScore(words: string[][], compact: string): number {
+export function matchScore(words: string[][], compact: string, lead?: string): number {
   if (!words.length) return 0;
   const used: string[] = [];
   for (const alts of words) {
-    const hit = alts.find((w) => compact.includes(w));
-    if (!hit) return 0;
+    let hit: string | undefined;
+    for (const w of alts) if (compact.includes(w)) { hit = w; break; }
+    if (hit === undefined) return 0;
     used.push(hit);
   }
-  const joined = used.join('');
-  if (compact === joined) return 3;
-  if (compact.startsWith(joined)) return 2;
+  const joined = used.length === 1 ? used[0] : used.join('');
+  if (compact === joined || lead === joined) return 3;
+  if (compact.startsWith(joined) || (lead !== undefined && lead.startsWith(joined))) return 2;
   return 1;
 }
